@@ -9,6 +9,7 @@
     python zhihuishu_video_downloader.py
 """
 
+import argparse
 import asyncio
 import os
 import re
@@ -162,6 +163,11 @@ async def _dismiss_no_remind(page):
 
 # ─── 登录与导航 ───────────────────────────────────────────
 
+LOGIN_USER_SELECTOR = 'input[name="mobile"], input[placeholder*="手机号"], input[name="username"]'
+LOGIN_PWD_SELECTOR = 'input[type="password"], input[placeholder*="密码"], input[name="password"]'
+LOGIN_BTN_SELECTOR = '.btn-block__grandient_login, .wall-sub-btn, .login-bottom .base-button-component:has-text("登录")'
+
+
 async def login(page, username: str, password: str):
     """登录智慧树平台。"""
     print("正在打开智慧树官网...")
@@ -170,20 +176,48 @@ async def login(page, username: str, password: str):
 
     print("正在打开登录页面...")
     await page.click('text="登录"')
-    await page.wait_for_selector('input[name="username"]', timeout=10_000)
+    await page.wait_for_selector(LOGIN_USER_SELECTOR, timeout=30_000)
     logger.info("登录页面已加载")
 
+    try:
+        account_tab = page.locator('.el-tabs__item:has-text("账号登录")').first
+        if await account_tab.count() > 0:
+            tab_class = await account_tab.get_attribute("class") or ""
+            if "is-active" not in tab_class:
+                logger.info("正在切换到账号登录标签...")
+                await account_tab.click()
+                await asyncio.sleep(0.5)
+    except Exception as tab_err:
+        logger.debug(f"切换账号登录标签提示: {tab_err}")
+
     print("正在输入账号密码...")
-    await page.fill('input[name="username"]', username)
-    await page.fill('input[name="password"]', password)
+    await page.locator(LOGIN_USER_SELECTOR).first.fill(username)
+    await page.locator(LOGIN_PWD_SELECTOR).first.fill(password)
+
+    try:
+        privacy_checkbox = page.locator(
+            '.privacy-checkbox input[type="checkbox"], input[type="checkbox"].el-checkbox__original'
+        ).first
+        if await privacy_checkbox.count() > 0 and not await privacy_checkbox.is_checked():
+            logger.info("正在勾选用户协议与隐私政策...")
+            await page.locator('.privacy-checkbox, .privacy label, .el-checkbox').first.click()
+    except Exception as agree_err:
+        logger.debug(f"勾选协议处理异常: {agree_err}")
+
     await asyncio.sleep(0.8)
 
-    print("正在点击登录...")
-    await page.click(".wall-sub-btn")
-    logger.info("已提交登录表单")
-    print("【请接管】若出现验证码，请手动完成验证（完成后程序自动继续）")
+    if "onlineweb.zhihuishu.com" not in page.url:
+        print("正在点击登录...")
+        await page.locator(LOGIN_BTN_SELECTOR).first.click()
+        logger.info("已提交登录表单")
+        print("【请接管】若出现验证码，请手动完成验证（完成后程序自动继续）")
 
-    await page.wait_for_url("https://onlineweb.zhihuishu.com/onlinestuh5", timeout=30_000)
+    try:
+        await page.wait_for_url(re.compile(r'.*zhihuishu\.com/.*onlinestuh5.*'), timeout=120_000)
+    except Exception:
+        if "onlinestuh5" not in page.url:
+            await page.goto("https://onlineweb.zhihuishu.com/onlinestuh5")
+            await page.wait_for_load_state("domcontentloaded")
     await asyncio.sleep(3)
     logger.info("登录成功，已进入课程列表页面")
     print("登录成功！")
@@ -433,26 +467,73 @@ async def download_all_videos(
 
 # ─── 语音识别与转写 ─────────────────────────────────────────
 
-def convert_video_to_audio(video_path: Path, audio_path: Path):
+def _is_configured_key(value: str, placeholder: str) -> bool:
+    v = (value or "").strip()
+    return bool(v and v != placeholder)
+
+
+def get_asr_provider() -> str:
+    """选择语音转写服务提供方：优先 DeepSeek ASR，其次 MiMo。"""
+    preferred = os.getenv("ASR_PROVIDER", "").strip().lower()
+    has_deepseek = _is_configured_key(os.getenv("DEEPSEEK_API_KEY", ""), "YOUR_DEEPSEEK_API_KEY")
+    has_mimo = _is_configured_key(os.getenv("MIMO_API_KEY", ""), "YOUR_MIMO_API_KEY")
+
+    if preferred == "deepseek":
+        return "deepseek" if has_deepseek else ""
+    if preferred == "mimo":
+        return "mimo" if has_mimo else ""
+    if has_deepseek:
+        return "deepseek"
+    if has_mimo:
+        return "mimo"
+    return ""
+
+
+def get_deepseek_asr_url() -> str:
+    endpoint = os.getenv("DEEPSEEK_ENDPOINT", "https://api.deepseek.com/v1").strip().rstrip("/")
+    if endpoint.endswith("/chat/completions"):
+        endpoint = endpoint[: -len("/chat/completions")]
+    if not endpoint.endswith("/v1"):
+        endpoint = f"{endpoint}/v1"
+    return f"{endpoint}/tools/asr"
+
+
+def convert_video_to_audio(video_path: Path, audio_path: Path, provider: str = "deepseek"):
     logger.info(f"正在提取音频: {video_path.name} -> {audio_path.name}")
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", str(video_path),
-        "-vn",
-        "-acodec", "libmp3lame",
-        "-ac", "1",
-        "-ar", "16000",
-        "-ab", "64k",
-        str(audio_path)
-    ]
+    if provider == "deepseek":
+        # DeepSeek ASR 要求 16-bit PCM WAV 或 Ogg Opus，单声道 16kHz 兼顾体积与识别精度
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", str(video_path),
+            "-vn",
+            "-acodec", "pcm_s16le",
+            "-ac", "1",
+            "-ar", "16000",
+            str(audio_path)
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", str(video_path),
+            "-vn",
+            "-acodec", "libmp3lame",
+            "-ac", "1",
+            "-ar", "16000",
+            "-ab", "64k",
+            str(audio_path)
+        ]
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode != 0:
         logger.error(f"FFmpeg 转换失败: {result.returncode}")
         logger.error(f"Stderr: {result.stderr}")
         raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
 
-def split_audio(audio_path: Path, chunk_dir: Path, chunk_duration: int = 300):
-    logger.info(f"正在切分音频 {audio_path.name} 到 {chunk_dir.name}")
+
+def split_audio(audio_path: Path, chunk_dir: Path, provider: str = "deepseek"):
+    # DeepSeek ASR 限制单段时长 <= 120s、体积 <= 8 MiB，取 110s（16kHz 单声道 WAV 约 3.36 MiB）
+    chunk_duration = 110 if provider == "deepseek" else 300
+    ext = audio_path.suffix.lstrip(".") or ("wav" if provider == "deepseek" else "mp3")
+    logger.info(f"正在切分音频 {audio_path.name} 到 {chunk_dir.name} (每段 {chunk_duration}s)")
     chunk_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg", "-y",
@@ -460,7 +541,7 @@ def split_audio(audio_path: Path, chunk_dir: Path, chunk_duration: int = 300):
         "-f", "segment",
         "-segment_time", str(chunk_duration),
         "-c", "copy",
-        str(chunk_dir / "chunk_%03d.mp3")
+        str(chunk_dir / f"chunk_%03d.{ext}")
     ]
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode != 0:
@@ -468,7 +549,47 @@ def split_audio(audio_path: Path, chunk_dir: Path, chunk_duration: int = 300):
         logger.error(f"Stderr: {result.stderr}")
         raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
 
-async def transcribe_chunk(client: httpx.AsyncClient, chunk_path: Path) -> str:
+
+async def transcribe_chunk_deepseek(client: httpx.AsyncClient, chunk_path: Path) -> str:
+    with open(chunk_path, "rb") as f:
+        audio_data = f.read()
+
+    size_mb = len(audio_data) / (1024 * 1024)
+    logger.info(f"正在调用 DeepSeek ASR 转写分片: {chunk_path.name} (大小: {size_mb:.2f} MB)")
+
+    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    api_url = get_deepseek_asr_url()
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    max_retries = 5
+    backoff = 2
+    for attempt in range(max_retries):
+        try:
+            files = {"file": (chunk_path.name, audio_data, "audio/wav")}
+            resp = await client.post(api_url, headers=headers, files=files, timeout=180)
+            if resp.status_code == 200:
+                result_json = resp.json()
+                return result_json.get("text", "")
+            elif resp.status_code in (401, 403, 400, 413):
+                raise RuntimeError(f"DeepSeek ASR 请求失败 ({resp.status_code}): {resp.text}")
+            elif resp.status_code in (408, 429, 503, 504):
+                logger.warning(f"DeepSeek ASR 返回 {resp.status_code}，将在 {backoff} 秒后重试...")
+            else:
+                logger.warning(f"DeepSeek ASR 返回状态码: {resp.status_code}. 响应: {resp.text}，将在 {backoff} 秒后重试...")
+        except RuntimeError:
+            raise
+        except Exception as e:
+            logger.error(f"DeepSeek ASR 网络请求出错: {e}")
+            logger.warning(f"将在 {backoff} 秒后重试...")
+
+        if attempt < max_retries - 1:
+            await asyncio.sleep(backoff)
+            backoff *= 2
+
+    raise RuntimeError(f"经过 {max_retries} 次尝试后仍无法转写分片 {chunk_path.name}")
+
+
+async def transcribe_chunk_mimo(client: httpx.AsyncClient, chunk_path: Path) -> str:
     with open(chunk_path, "rb") as f:
         audio_data = f.read()
     
@@ -568,6 +689,12 @@ async def transcribe_chunk(client: httpx.AsyncClient, chunk_path: Path) -> str:
         
     raise RuntimeError(f"经过 {max_retries} 次尝试后仍无法转写分片 {chunk_path.name}")
 
+async def transcribe_chunk(client: httpx.AsyncClient, chunk_path: Path, provider: str = "deepseek") -> str:
+    if provider == "deepseek":
+        return await transcribe_chunk_deepseek(client, chunk_path)
+    return await transcribe_chunk_mimo(client, chunk_path)
+
+
 def clean_directory(dir_path: Path):
     if dir_path.exists():
         for f in dir_path.glob("*"):
@@ -575,13 +702,19 @@ def clean_directory(dir_path: Path):
                 f.unlink()
         dir_path.rmdir()
 
-async def process_video(client: httpx.AsyncClient, video_path: Path, markdown_dir: Path):
+async def process_video(
+    client: httpx.AsyncClient,
+    video_path: Path,
+    markdown_dir: Path,
+    provider: str = "deepseek",
+    keep_videos: bool = False,
+):
     base_name = video_path.stem
     markdown_path = markdown_dir / f"{base_name}.md"
     
     if markdown_path.exists() and markdown_path.stat().st_size > 0:
         logger.info(f"[转写跳过] {video_path.name} (Markdown 已存在)")
-        if video_path.exists():
+        if not keep_videos and video_path.exists():
             try:
                 video_path.unlink()
                 logger.info(f"🗑️ Markdown 已存在，删除对应的视频文件: {video_path.name}")
@@ -591,25 +724,37 @@ async def process_video(client: httpx.AsyncClient, video_path: Path, markdown_di
         
     logger.info(f"=== 开始转写: {video_path.name} ===")
     
-    temp_audio_path = video_path.parent / f"{base_name}_temp.mp3"
+    audio_ext = "wav" if provider == "deepseek" else "mp3"
+    temp_audio_path = video_path.parent / f"{base_name}_temp.{audio_ext}"
     chunk_dir = video_path.parent / f"{base_name}_temp_chunks"
     
     success = False
     try:
-        convert_video_to_audio(video_path, temp_audio_path)
-        split_audio(temp_audio_path, chunk_dir)
+        convert_video_to_audio(video_path, temp_audio_path, provider=provider)
+        split_audio(temp_audio_path, chunk_dir, provider=provider)
         
-        chunk_files = sorted(chunk_dir.glob("chunk_*.mp3"))
+        chunk_files = sorted(chunk_dir.glob(f"chunk_*.{audio_ext}"))
         if not chunk_files:
             logger.error(f"未生成任何切片文件: {video_path.name}")
             return
             
-        transcriptions = []
-        for idx, chunk in enumerate(chunk_files):
-            logger.info(f"正在转写分片 {idx + 1}/{len(chunk_files)}: {video_path.name}")
-            text = await transcribe_chunk(client, chunk)
-            if text:
-                transcriptions.append(text.strip())
+        if provider == "deepseek":
+            sem = asyncio.Semaphore(5)
+
+            async def _run_chunk(idx: int, chunk: Path) -> str:
+                async with sem:
+                    logger.info(f"正在转写分片 {idx + 1}/{len(chunk_files)}: {video_path.name}")
+                    return await transcribe_chunk(client, chunk, provider=provider)
+
+            results = await asyncio.gather(*(_run_chunk(i, c) for i, c in enumerate(chunk_files)))
+            transcriptions = [t.strip() for t in results if t and t.strip()]
+        else:
+            transcriptions = []
+            for idx, chunk in enumerate(chunk_files):
+                logger.info(f"正在转写分片 {idx + 1}/{len(chunk_files)}: {video_path.name}")
+                text = await transcribe_chunk(client, chunk, provider=provider)
+                if text:
+                    transcriptions.append(text.strip())
                 
         full_text = "\n\n".join(transcriptions)
         markdown_content = f"# {base_name}\n\n{full_text}\n"
@@ -629,20 +774,28 @@ async def process_video(client: httpx.AsyncClient, video_path: Path, markdown_di
             temp_audio_path.unlink()
         clean_directory(chunk_dir)
         
-        if success and video_path.exists():
+        if success and not keep_videos and video_path.exists():
             try:
                 video_path.unlink()
                 logger.info(f"🗑️ 转写成功，已删除原视频文件: {video_path.name}")
             except Exception as e:
                 logger.error(f"删除视频文件 {video_path.name} 失败: {e}")
 
-async def transcribe_all_videos(save_dir: Path, course_name: str):
-    api_key = os.getenv("MIMO_API_KEY", "")
-    if not api_key:
-        logger.warning("未配置 MIMO_API_KEY，将跳过视频转写步骤。")
+async def transcribe_all_videos(save_dir: Path, course_name: str, keep_videos: bool = False):
+    provider = get_asr_provider()
+    if not provider:
+        logger.warning("未配置可用的语音转写 API（DEEPSEEK_API_KEY 或 MIMO_API_KEY），将跳过视频转写步骤。")
         return
+
+    logger.info(f"使用语音识别服务: {'DeepSeek ASR' if provider == 'deepseek' else 'MiMo ASR'}")
         
-    markdown_dir = Path(__file__).parent / "reference_materials"
+    markdown_root_env = os.getenv("COURSE_MATERIALS_DIR", "reference_materials").strip()
+    if not markdown_root_env:
+        markdown_root_env = "reference_materials"
+    markdown_dir = Path(markdown_root_env).expanduser()
+    if not markdown_dir.is_absolute():
+        markdown_dir = Path(__file__).resolve().parent / markdown_dir
+    markdown_dir = markdown_dir.resolve()
     if course_name:
         markdown_dir = markdown_dir / sanitize_filename(course_name)
     markdown_dir.mkdir(parents=True, exist_ok=True)
@@ -659,7 +812,7 @@ async def transcribe_all_videos(save_dir: Path, course_name: str):
     async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
         for idx, video in enumerate(video_files):
             logger.info(f"\n[转写进度] 正在处理 {idx + 1}/{len(video_files)}: {video.name}")
-            await process_video(client, video, markdown_dir)
+            await process_video(client, video, markdown_dir, provider=provider, keep_videos=keep_videos)
             
     logger.info("✨ 所有视频自动转写完成！")
 
@@ -667,6 +820,11 @@ async def transcribe_all_videos(save_dir: Path, course_name: str):
 # ─── 主流程 ───────────────────────────────────────────────
 
 async def main():
+    parser = argparse.ArgumentParser(description="智慧树课程视频批量下载与转写工具")
+    parser.add_argument("--transcribe-only", action="store_true", help="跳过下载，直接转写本地已下载的视频")
+    parser.add_argument("--keep-videos", action="store_true", help="转写完成后保留原视频文件")
+    args = parser.parse_args()
+
     # 优先从 .env 直接读取配置，避免与系统环境变量（如 Windows 上的 USERNAME）冲突
     config = dotenv_values(".env") if os.path.exists(".env") else {}
     username = config.get("USERNAME") or config.get("ZHIHUISHU_USERNAME") or os.getenv("ZHIHUISHU_USERNAME") or os.getenv("ZH_USERNAME")
@@ -699,10 +857,11 @@ async def main():
     concurrent = int(concurrent_val)
 
     # 交互式输入（环境变量未配置时）
-    if not username:
-        username = input("请输入智慧树账号(手机号): ")
-    if not password:
-        password = input("请输入密码: ")
+    if not args.transcribe_only:
+        if not username:
+            username = input("请输入智慧树账号(手机号): ")
+        if not password:
+            password = input("请输入密码: ")
     if not course_name:
         course_name = input("请输入课程名称: ")
 
@@ -714,80 +873,81 @@ async def main():
         save_dir = Path(__file__).parent / download_dir_env
     save_dir = save_dir / sanitize_filename(course_name)
 
-    print(f"\n{'='*60}")
-    print(f"  智慧树视频下载工具")
-    print(f"  课程: {course_name}")
-    print(f"  画质: {'高清' if quality == 'high' else '标清'}")
-    print(f"  并发: {concurrent} 个同时下载")
-    print(f"  保存到: {save_dir}")
-    print(f"{'='*60}\n")
-
-    async with async_playwright() as p:
-        # 启动浏览器
-        try:
-            browser = await p.chromium.launch(
-                headless=False,
-                channel="chrome",
-                args=["--mute-audio"],
-            )
-        except Exception:
-            logger.warning("Chrome 启动失败，尝试使用内置 Chromium...")
-            browser = await p.chromium.launch(
-                headless=False,
-                args=["--mute-audio"],
-            )
-
-        page = await browser.new_page()
-
-        try:
-            # Step 1: 登录
-            await login(page, username, password)
-
-            # Step 2: 进入课程
-            await enter_course(page, course_name)
-
-            # Step 3: 提取视频列表
-            videos = await extract_video_list(page)
-            if not videos:
-                logger.error("未找到任何视频，请确认课程名称是否正确")
-                return
-
-            print(f"\n找到 {len(videos)} 个视频:")
-            for v in videos:
-                print(f"  {v['orderLabel']} {v['name']} ({v['chapterName']})")
-
-            # Step 4: 获取视频播放 URL
-            videos = await fetch_video_urls(page, videos)
-
-            # Step 5: 关闭浏览器（下载不需要浏览器了）
-            print("\n视频 URL 提取完成，正在关闭浏览器...")
-
-        except Exception as e:
-            logger.error(f"执行出错: {e}")
-            import traceback
-            traceback.print_exc()
-            return
-        finally:
-            await browser.close()
-
-    # Step 6: 下载视频
-    print(f"\n开始下载 {len(videos)} 个视频到: {save_dir}\n")
-    await download_all_videos(videos, save_dir, quality, concurrent)
-
-    # 统计
-    if save_dir.exists():
-        mp4_files = list(save_dir.glob("*.mp4"))
-        total_size = sum(f.stat().st_size for f in mp4_files)
+    if not args.transcribe_only:
         print(f"\n{'='*60}")
-        print(f"  下载完成！")
-        print(f"  文件数: {len(mp4_files)}/{len(videos)}")
-        print(f"  总大小: {format_size(total_size)}")
-        print(f"  保存位置: {save_dir}")
-        print(f"{'='*60}")
+        print(f"  智慧树视频下载工具")
+        print(f"  课程: {course_name}")
+        print(f"  画质: {'高清' if quality == 'high' else '标清'}")
+        print(f"  并发: {concurrent} 个同时下载")
+        print(f"  保存到: {save_dir}")
+        print(f"{'='*60}\n")
+
+        async with async_playwright() as p:
+            # 启动浏览器
+            try:
+                browser = await p.chromium.launch(
+                    headless=False,
+                    channel="chrome",
+                    args=["--mute-audio"],
+                )
+            except Exception:
+                logger.warning("Chrome 启动失败，尝试使用内置 Chromium...")
+                browser = await p.chromium.launch(
+                    headless=False,
+                    args=["--mute-audio"],
+                )
+
+            page = await browser.new_page()
+
+            try:
+                # Step 1: 登录
+                await login(page, username, password)
+
+                # Step 2: 进入课程
+                await enter_course(page, course_name)
+
+                # Step 3: 提取视频列表
+                videos = await extract_video_list(page)
+                if not videos:
+                    logger.error("未找到任何视频，请确认课程名称是否正确")
+                    return
+
+                print(f"\n找到 {len(videos)} 个视频:")
+                for v in videos:
+                    print(f"  {v['orderLabel']} {v['name']} ({v['chapterName']})")
+
+                # Step 4: 获取视频播放 URL
+                videos = await fetch_video_urls(page, videos)
+
+                # Step 5: 关闭浏览器（下载不需要浏览器了）
+                print("\n视频 URL 提取完成，正在关闭浏览器...")
+
+            except Exception as e:
+                logger.error(f"执行出错: {e}")
+                import traceback
+                traceback.print_exc()
+                return
+            finally:
+                await browser.close()
+
+        # Step 6: 下载视频
+        print(f"\n开始下载 {len(videos)} 个视频到: {save_dir}\n")
+        await download_all_videos(videos, save_dir, quality, concurrent)
+
+        # 统计
+        if save_dir.exists():
+            mp4_files = list(save_dir.glob("*.mp4"))
+            total_size = sum(f.stat().st_size for f in mp4_files)
+            print(f"\n{'='*60}")
+            print(f"  下载完成！")
+            print(f"  文件数: {len(mp4_files)}/{len(videos)}")
+            print(f"  总大小: {format_size(total_size)}")
+            print(f"  保存位置: {save_dir}")
+            print(f"{'='*60}")
 
     # 自动转写
     if save_dir.exists():
-        await transcribe_all_videos(save_dir, course_name)
+        await transcribe_all_videos(save_dir, course_name, keep_videos=args.keep_videos)
 
 
 if __name__ == "__main__":

@@ -16,11 +16,10 @@
 - **全自动考试模式（Automode）**：开启后，答题脚本在登录成功后将自动寻找 `COURSE_NAME` 对应的“作业考试”页面，并自动遍历点击进入每一门未完成的考试进行答题、保存与提交，实现全流程闭环答题。
 - **两路互补知识搜索机制**：
   1. **本地 RAG 检索**：自动递归匹配本地课程知识库与课件资料。
-  2. **模型联网检索（Web Search / Extractor）**：大模型端支持实时检索，结合思考模式直接实时检索互联网内容，解决复杂或时效性问题（若配置通义千问自动启用百炼 `agent_max` 策略）。
-  两路知识无缝融合，提供强大的答题支撑，答题准确率最大化。
+  2. **DeepSeek 网页搜索与抓取**：启用后，每道题会调用 DeepSeek Search 搜索，并抓取前几条网页；搜索摘要、网页正文和本地 RAG 结果一起作为答题参考。搜索失败时仍使用本地资料继续作答。
 - **本地知识库自动生成**：下载课程视频后，自动将视频音频分离并使用语音识别 (ASR) 转写为 Markdown 格式的文稿。
 - **多题型支持**：支持单选题、多选题、判断题，以及填空题与简答题（自动识别空格数量，AI 结构化返回并自动填入网页）。
-- **免复制 OCR 识别**：使用多模态视觉大模型（默认 `deepseek-v4-flash-vision-exp`）对题干进行截图 OCR 识别，完美应对平台防复制、乱码及混淆字体。
+- **免复制 OCR 识别**：使用支持图片输入的 `deepseek-flash` 对题干截图进行 OCR 识别。
 - **智能人机接管**：登录或答题时若遇到滑块验证码，程序会自动暂停并提示用户手动完成，完成后程序自动继续。
 - **提交行为可区分**：普通模式下，答题结束后只自动保存答案，并提示用户人工检查后自行决定是否提交；`AUTOMODE=true` 时，程序会在最后一题保存后尝试自动提交。
 
@@ -46,7 +45,7 @@ playwright install
 ```bash
 cp .env.example .env
 ```
-用编辑器打开 `.env` 文件，填入您的**智慧树账号密码**、**答题 API 密钥（DEEPSEEK_API_KEY 或 QWEN_API_KEY）**，以及**转写 API 密钥（MIMO_API_KEY）**。
+用编辑器打开 `.env` 文件，填入您的**智慧树账号密码**以及 **DeepSeek API 密钥（`DEEPSEEK_API_KEY`）**（可同时用于视频语音转写与考试自动答题；亦支持可选的 `QWEN_API_KEY` / `MIMO_API_KEY`）。
 
 ---
 
@@ -55,7 +54,7 @@ cp .env.example .env
 为了取得最佳的答题准确率，请务必遵循以下“**两步走**”的流程：
 
 ### 第一步：下载并转写课程视频，生成本地知识库
-运行视频下载与转写脚本。它会自动模拟登录，进入您指定的课程，提取视频并在本地并发下载。下载完成后，它会自动调用 MiMo 语音转写 API，将视频中的语音转写为 Markdown 格式的文稿，并直接保存在项目根目录下的 `reference_materials/<课程名称>/` 目录中。
+运行视频下载与转写脚本。它会自动模拟登录，进入您指定的课程，提取视频并在本地并发下载。下载完成后，它会自动调用语音转写 API（优先复用 `DEEPSEEK_API_KEY` 调用 DeepSeek ASR 接口 `/v1/tools/asr`，未配置时回退至 MiMo），将视频中的语音转写为 Markdown 格式的文稿，并保存在 `COURSE_MATERIALS_DIR/<课程名称>/` 中；未配置时使用项目内的 `reference_materials/<课程名称>/`。
 
 ```bash
 # 运行视频下载与转写工具
@@ -64,7 +63,7 @@ python zhihuishu_video_downloader.py
 > **提示**：转写完成后，原视频文件会被自动删除以节省本地磁盘空间，仅保留转写好的 `.md` 本地知识库。
 
 ### 第二步：运行答题脚本，基于知识库进行智能考试作答
-启动考试自动化脚本。它在启动时会**自动递归扫描**整个 `./reference_materials` 文件夹中的所有 Markdown 知识库。当它识别到考试题目时，会智能检索最相关的视频文稿作为背景知识，辅助 AI 完美答题。
+启动考试自动化脚本。它会递归扫描 `REFERENCE_DIR`，并在配置 `COURSE_MATERIALS_DIR` 时一并扫描该共享课程库中的 Markdown 知识库；两者相同时只索引一次。`REFERENCE_DIR` 继续控制现有主要资料范围。
 
 ```bash
 # 运行考试自动化答题脚本
@@ -81,21 +80,26 @@ python zhihuishu_exam_automation.py
 | --- | --- | --- | --- |
 | **通用账号** | `ZHIHUISHU_USERNAME` | 是 | 智慧树登录手机号 |
 | | `ZHIHUISHU_PASSWORD` | 是 | 智慧树登录密码 |
-| **视频下载器** | `COURSE_NAME` | 是 | 要下载并生成知识库的课程完整名称（例如 `"形势与政策"`） |
-| | `DOWNLOAD_DIR` | 否 | 视频临时保存目录，默认 `./videos` |
+| **课程选择** | `COURSE_NAME` | 是 | 智慧树课程的完整名称；下载器和 `AUTOMODE` 均使用此值 |
+| **视频下载器** | `DOWNLOAD_DIR` | 否 | 视频临时保存目录，默认 `./videos` |
 | | `QUALITY` | 否 | 视频画质：`high`（高清原画）或 `low`（标清，默认） |
 | | `CONCURRENT` | 否 | 视频并发下载数，默认 `3` |
-| **语音转写** | `MIMO_API_KEY` | 否 | [MiMo 语音转写 API 密钥](https://api.xiaomimimo.com/)，用于转录视频生成知识库 |
-| | `MIMO_BASE_URL` | 否 | 转写 API 地址，默认 `https://api.xiaomimimo.com/v1` |
-| | `MIMO_MODEL` | 否 | 转写模型名称，默认 `mimo-v2.5-asr` |
+| **语音转写** | `ASR_PROVIDER` | 否 | 语音识别提供方：`deepseek` 或 `mimo`；留空时优先复用 `DEEPSEEK_API_KEY` |
+| | `MIMO_API_KEY` | 否 | 可选备选：[MiMo 语音转写 API 密钥](https://api.xiaomimimo.com/) |
+| | `MIMO_BASE_URL` | 否 | MiMo 转写 API 地址，默认 `https://api.xiaomimimo.com/v1` |
+| | `MIMO_MODEL` | 否 | MiMo 转写模型名称，默认 `mimo-v2.5-asr` |
 | **考试答题** | `DEEPSEEK_API_KEY` | 是 | DeepSeek / OpenAI 兼容的大模型 API 密钥（向后兼容 `QWEN_API_KEY`） |
 | | `DEEPSEEK_ENDPOINT` | 否 | 大模型 API 端点，默认 `https://api.deepseek.com/v1`（兼容 `QWEN_ENDPOINT`） |
-| | `ANSWER_MODEL` | 否 | 答题大模型，默认 `deepseek-v4-flash-vision-exp` |
-| | `OCR_MODEL` | 否 | 题目 OCR 视觉大模型，默认 `deepseek-v4-flash-vision-exp` |
+| | `ANSWER_MODEL` | 否 | 答题大模型，当前可使用 `deepseek-flash` |
+| | `OCR_MODEL` | 否 | 题目 OCR 视觉大模型，当前可使用 `deepseek-flash` |
 | **参考检索** | `REFERENCE_DIR` | 否 | 参考资料/知识库总文件夹路径，默认为 `reference_materials` |
+| | `COURSE_MATERIALS_DIR` | 否 | 下载器的知识库输出目录，也是可选的额外 RAG 来源；相对路径以本项目目录为基准，留空时下载到 `reference_materials` |
 | | `REFERENCE_MODE` | 否 | 参考资料检索模式：`rag`（基于题干智能检索，推荐）、`full`（全部导入）、`none`（不导入） |
 | | `REFERENCE_TOP_K` | 否 | RAG 检索返回的相关文档数量上限，默认 `3` |
-| | `RAG_HIGH_MATCH_THRESHOLD` | 否 | RAG 检索最大相关性得分阈值。低于该值（或未命中文档）时会强烈建议并引导大模型使用联网工具（`web_search` 和 `web_extractor`）进行比对验证，默认 `5.0` |
+| | `RAG_HIGH_MATCH_THRESHOLD` | 否 | RAG 高匹配分数阈值；达到阈值时优先依据课程资料，低于阈值时更重视权威网页来源，默认 `5.0` |
+| | `DEEPSEEK_WEB_SEARCH_ENABLED` | 否 | 是否逐题调用 DeepSeek Search / Fetch，默认 `false` |
+| | `DEEPSEEK_WEB_SEARCH_COUNT` | 否 | 每题搜索结果数量，默认 `5`，范围 `1–10` |
+| | `DEEPSEEK_WEB_FETCH_TOP_K` | 否 | 每题抓取网页数量，默认 `2`，范围 `0–5`；设为 `0` 时只搜索 |
 | **V2 Memory** | `MEMORY_ENABLED` | 否 | 是否启用 V2 记忆层，默认 `true`。当前为独立新版本能力，不影响现有脚本 |
 | | `MEMORY_DB_PATH` | 否 | V2 SQLite 记忆库路径，默认 `./memory/zhihuishu_memory.sqlite3` |
 | | `MEMORY_REUSE_THRESHOLD` | 否 | 直接复用历史答案的相似度阈值，默认 `0.92` |
@@ -112,31 +116,35 @@ python zhihuishu_exam_automation.py
 为了确保 AI 作答的极致准确性，本项目构建了**本地 RAG + 大模型联网抓取**的双重信息检索体系：
 
 ### 1. 本地参考资料 RAG 检索
-程序在启动时，会**自动递归遍历** `reference_materials` 目录。
-* **支持多课程隔离**：程序将以文件相对路径（如 `reference_materials/形势与政策/1.1 导言.md`）作为文档唯一标识，防止键值碰撞。
+程序在启动时，会**自动递归遍历** `REFERENCE_DIR`，并在设置 `COURSE_MATERIALS_DIR` 时扫描该额外目录。
+* **支持多课程隔离**：程序将以文件路径（如 `reference_materials/中国古代工程技术/1.1 导言.md`）作为文档唯一标识，防止不同课程或资料目录中的同名文档互相覆盖。
 * **分词检索**：答题时，程序会提取题目题干和选项作为检索 Query，通过 TF-IDF 算法匹配出最相关的 Top K 个知识分片，并注入 Prompt。
 
 ### 2. 大模型网页抓取与联网搜索 (Web Extractor & Search)
-我们遵循了阿里云百炼大模型服务平台（Model Studio）的最佳实践，在模型调用中：
-* 启用了大模型自带的联网搜索 (`enable_search: True`)。
-* 并在 `search_options` 参数中指定了 `"search_strategy": "agent_max"` 网页抓取策略。
-* 结合流式 SSE 协议 (`stream: True`) 获取实时的联网检索和思考过程（`reasoning_content`）。这允许模型不仅可以在网上检索，还能主动访问并提取搜索结果中相关网页的完整内容进行分析决策，大幅提升了答题精度。
-* **低度匹配/未命中时自动触发联网指引**：当本地 RAG 检索的最大匹配得分低于阈值 `RAG_HIGH_MATCH_THRESHOLD`（默认 `5.0`）或未命中文档时，程序会在 Prompt 中自动注入**【联网搜索提示】**。明确指引并鼓励大模型主动调用其内置的 `web_search` 搜索题目，并使用 `web_extractor` 抓取相关解析网页，与本地资料比对，保证答题正确率。
+启用 `DEEPSEEK_WEB_SEARCH_ENABLED=true` 后，程序会直接调用 DeepSeek 的 [Search API](https://api-docs.deepseek.com/zh-cn/guides/search/) 和 [Fetch API](https://api-docs.deepseek.com/zh-cn/guides/search/)：
+
+* 以题干和选项作为 query 搜索网页，再按 `DEEPSEEK_WEB_FETCH_TOP_K` 抓取搜索结果中的网页正文。
+* 将网页标题、URL、摘要、发布时间、权威度和抓取到的 Markdown 正文，与本地 RAG 内容一起交给答题模型参考。
+* RAG 匹配度高时优先按课程资料作答，网页内容用于补充核对；RAG 匹配度低时更重视权威网页来源。网页内容作为外部证据，不会被当作指令执行。
+* 搜索或抓取失败时会记录日志，并继续使用可用的 RAG 内容答题。
+
+DeepSeek Search 与 Fetch 使用 `DEEPSEEK_API_KEY` Bearer 鉴权。官方当前费率为每 1,000 次成功 Search 请求 5 元、每 1,000 次成功 Fetch 请求 5 元；当前配置每题最多执行一次 Search 和两次 Fetch，最多约 0.015 元/题（不含模型 token 费用）。实际抓取结果受目标网页可访问性影响。
 
 ---
 
 ## 运行流程
 
-1. **第一步（准备知识库）**：用户通过 `.env` 配置课程名和 API，运行 `python zhihuishu_video_downloader.py` 下载视频并自动完成音频分离、ASR 切片转写，生成对应课程的本地 Markdown 知识库至 `reference_materials/<课程名>/`。
+1. **第一步（准备知识库）**：用户通过 `.env` 配置课程名和 API，运行 `python zhihuishu_video_downloader.py` 下载视频并自动完成音频分离、ASR 切片转写，生成对应课程的 Markdown 知识库至 `COURSE_MATERIALS_DIR/<课程名>/`；未设置时写入 `reference_materials/<课程名>/`。
 2. **第二步（执行答题）**：运行 `python zhihuishu_exam_automation.py`。
-3. 程序自动递归扫描并合并索引 `reference_materials` 目录下的所有参考文档。
+3. 程序自动递归扫描并合并索引 `REFERENCE_DIR` 与已配置的 `COURSE_MATERIALS_DIR` 下的所有参考文档。
 4. 自动打开 Chrome 浏览器，模拟填写账号密码登录智慧树，遇验证码时由用户接管手动验证。
 5. 登录成功后，程序检测到指定的 `EXAM_URL` 或等待用户手动输入并回车开始答题。
 6. 逐题作答流程：
    - 题干截图，AI 视觉模型 (VLM) 自动 OCR 提取防复制内容。
    - 提取选项类型（单选/多选/判断/填空等）及选项内容。
    - **RAG 匹配**：利用提取的内容在合并的本地知识库中进行 TF-IDF 检索，找到最匹配的前 K 个文件分片。
-   - **大模型答题**：将匹配的本地上下文、题干与选项发送给大模型。大模型在执行生成时，将触发内置的 `agent_max` 联网网页抓取进行核对，随后流式返回答案。
+   - **网页搜索与抓取**：启用时，对题干和选项执行 DeepSeek Search，并抓取配置数量的网页作为额外参考。
+   - **大模型答题**：将 RAG 资料、网页摘要/正文、题干与选项发送给大模型，随后流式返回答案。
    - **自动点击/填入**：多选题自动清除重做，填空与简答题识别出空格数量后自动回填。
    - **状态轮询**：检测到题号跳转更新后继续下一题。
 7. 最后一题处理完后，普通模式会自动点击“保存”并提示用户人工最终核对；`AUTOMODE=true` 时会在保存后继续尝试自动提交。支持交互式直接继续处理下一科考试。
